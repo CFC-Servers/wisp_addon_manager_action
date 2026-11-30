@@ -1,22 +1,37 @@
 name: Publish
 
 on:
-  release:
-    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v1.6.0)"
+        required: true
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          node-version: 20
 
       - name: Install deps and build
         run: npm ci && npm run build
 
-      - uses: JasonEtco/build-and-tag-action@v2
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: Commit compiled action
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add dist/
+          git commit -m "Automatic compilation" || echo "No dist changes"
+          git push
+
+      - name: Tag release
+        run: |
+          git tag "${{ inputs.version }}"
+          git push origin "${{ inputs.version }}" v1 --force
