@@ -34,4 +34,5 @@ jobs:
       - name: Tag release
         run: |
           git tag "${{ inputs.version }}"
-          git push origin "${{ inputs.version }}" v1 --force
+          git push origin "refs/tags/${{ inputs.version }}"
+          git push origin HEAD:refs/tags/v1 --force
