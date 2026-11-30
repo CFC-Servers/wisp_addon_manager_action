@@ -21,7 +21,11 @@ jobs:
           node-version: 20
 
       - name: Install deps and build
-        run: npm ci && npm run build
+        run: |
+          npm ci
+          rm -rf dist
+          npm run build
+          rm -f dist/package.json
 
       - name: Commit compiled action
         run: |

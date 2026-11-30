@@ -37,3 +37,12 @@ jobs:
 ```
 
 You can add secrets to a repository in the settings -> Secrets and variables -> Actions.
+
+## Release chain
+
+`wispjs` -> `wisp_addon_manager` -> `wisp_addon_manager_action`
+
+- **wispjs**: push to `main`, run the [Deploy workflow](https://github.com/CFC-Servers/wispjs/actions/workflows/release.yml) with a version
+- **wisp_addon_manager**: bump the `wispjs` version, run `npx tsc`, commit `src/` and `dist/`
+- **wisp_addon_manager_action**: run the [Publish workflow](https://github.com/CFC-Servers/wisp_addon_manager_action/actions/workflows/publish.yml) with a tag (it moves `v1`)
+
