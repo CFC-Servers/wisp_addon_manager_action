@@ -34637,6 +34637,11 @@ function wrappy (fn, cb) {
 "use strict";
 
 
+const { websocketMask, websocketUnmask } = __nccwpck_require__(3685);
+const {
+  types: { isAnyArrayBuffer }
+} = __nccwpck_require__(3837);
+
 const { EMPTY_BUFFER } = __nccwpck_require__(3481);
 
 const FastBuffer = Buffer[Symbol.species];
@@ -34728,7 +34733,7 @@ function toBuffer(data) {
 
   let buf;
 
-  if (data instanceof ArrayBuffer) {
+  if (isAnyArrayBuffer(data)) {
     buf = new FastBuffer(data);
   } else if (ArrayBuffer.isView(data)) {
     buf = new FastBuffer(data.buffer, data.byteOffset, data.byteLength);
@@ -34748,8 +34753,17 @@ module.exports = {
   unmask: _unmask
 };
 
-/* istanbul ignore else  */
-if (!process.env.WS_NO_BUFFER_UTIL) {
+if (websocketMask) {
+  module.exports.mask = function (source, mask, output, offset, length) {
+    if (length < 24) _mask(source, mask, output, offset, length);
+    else websocketMask(source, mask, output, offset, length);
+  };
+
+  module.exports.unmask = function (buffer, mask) {
+    if (buffer.length < 24) _unmask(buffer, mask);
+    else websocketUnmask(buffer, mask);
+  };
+} /* istanbul ignore else  */ else if (!process.env.WS_NO_BUFFER_UTIL) {
   try {
     const bufferUtil = __nccwpck_require__(9424);
 
@@ -35390,6 +35404,7 @@ const kTotalLength = Symbol('total-length');
 const kCallback = Symbol('callback');
 const kBuffers = Symbol('buffers');
 const kError = Symbol('error');
+const windowBitsRegex = /^(?:[89]|1[0-5])$/;
 
 //
 // We limit zlib concurrency, which prevents severe memory fragmentation
@@ -35485,7 +35500,7 @@ class PerMessageDeflate {
   /**
    * Accept an extension negotiation offer/response.
    *
-   * @param {Array} configurations The extension negotiation offers/reponse
+   * @param {Array} configurations The extension negotiation offers/response
    * @return {Object} Accepted configuration
    * @public
    */
@@ -35544,7 +35559,9 @@ class PerMessageDeflate {
             (typeof opts.serverMaxWindowBits === 'number' &&
               opts.serverMaxWindowBits > params.server_max_window_bits))) ||
         (typeof opts.clientMaxWindowBits === 'number' &&
-          !params.client_max_window_bits)
+          (typeof params.client_max_window_bits === 'number'
+            ? opts.clientMaxWindowBits > params.client_max_window_bits
+            : !params.client_max_window_bits))
       ) {
         return false;
       }
@@ -35614,7 +35631,7 @@ class PerMessageDeflate {
   /**
    * Normalize parameters.
    *
-   * @param {Array} configurations The extension negotiation offers/reponse
+   * @param {Array} configurations The extension negotiation offers/response
    * @return {Array} The offers/response with normalized parameters
    * @private
    */
@@ -35631,26 +35648,24 @@ class PerMessageDeflate {
 
         if (key === 'client_max_window_bits') {
           if (value !== true) {
-            const num = +value;
-            if (!Number.isInteger(num) || num < 8 || num > 15) {
+            if (!windowBitsRegex.test(value)) {
               throw new TypeError(
                 `Invalid value for parameter "${key}": ${value}`
               );
             }
-            value = num;
+            value = +value;
           } else if (!this._isServer) {
             throw new TypeError(
               `Invalid value for parameter "${key}": ${value}`
             );
           }
         } else if (key === 'server_max_window_bits') {
-          const num = +value;
-          if (!Number.isInteger(num) || num < 8 || num > 15) {
+          if (!windowBitsRegex.test(value)) {
             throw new TypeError(
               `Invalid value for parameter "${key}": ${value}`
             );
           }
-          value = num;
+          value = +value;
         } else if (
           key === 'client_no_context_takeover' ||
           key === 'server_no_context_takeover'
@@ -35990,6 +36005,7 @@ class Receiver extends Writable {
 
     this._totalPayloadLength = 0;
     this._messageLength = 0;
+    this._numFragments = 0;
     this._fragments = [];
 
     this._errored = false;
@@ -36123,7 +36139,23 @@ class Receiver extends Writable {
       return;
     }
 
-    const buf = this.consume(2);
+    let buf = this._buffers[0];
+
+    if (buf.length > 2) {
+      //
+      // Only advance `this._buffers[0]` by 2 bytes. The first 2 bytes can
+      // be read directly from `buf` without allocating another buffer via
+      // `this.consume(2)`.
+      //
+      this._bufferedBytes -= 2;
+      this._buffers[0] = new FastBuffer(
+        buf.buffer,
+        buf.byteOffset + 2,
+        buf.length - 2
+      );
+    } else {
+      buf = this.consume(2);
+    }
 
     if ((buf[0] & 0x30) !== 0x00) {
       const error = this.createError(
@@ -36408,8 +36440,29 @@ class Receiver extends Writable {
       }
     }
 
+    //
+    // The mask is a view into the buffer the stream delivered, which is commonly
+    // 64 KiB, and it is not needed once the payload above has been unmasked.
+    // Leaving it set would pin that whole buffer until the next frame arrives,
+    // which on an idle connection can be indefinitely.
+    //
+    this._mask = undefined;
+
     if (this._opcode > 0x07) {
       this.controlMessage(data, cb);
+      return;
+    }
+
+    if (this._maxFragments > 0 && ++this._numFragments > this._maxFragments) {
+      const error = this.createError(
+        RangeError,
+        'Too many message fragments',
+        false,
+        1008,
+        'WS_ERR_TOO_MANY_BUFFERED_PARTS'
+      );
+
+      cb(error);
       return;
     }
 
@@ -36420,22 +36473,6 @@ class Receiver extends Writable {
     }
 
     if (data.length) {
-      if (
-        this._maxFragments > 0 &&
-        this._fragments.length >= this._maxFragments
-      ) {
-        const error = this.createError(
-          RangeError,
-          'Too many message fragments',
-          false,
-          1008,
-          'WS_ERR_TOO_MANY_BUFFERED_PARTS'
-        );
-
-        cb(error);
-        return;
-      }
-
       //
       // This message is not compressed so its length is the sum of the payload
       // length of all fragments.
@@ -36475,22 +36512,6 @@ class Receiver extends Writable {
           return;
         }
 
-        if (
-          this._maxFragments > 0 &&
-          this._fragments.length >= this._maxFragments
-        ) {
-          const error = this.createError(
-            RangeError,
-            'Too many message fragments',
-            false,
-            1008,
-            'WS_ERR_TOO_MANY_BUFFERED_PARTS'
-          );
-
-          cb(error);
-          return;
-        }
-
         this._fragments.push(buf);
       }
 
@@ -36517,6 +36538,7 @@ class Receiver extends Writable {
     this._totalPayloadLength = 0;
     this._messageLength = 0;
     this._fragmented = 0;
+    this._numFragments = 0;
     this._fragments = [];
 
     if (this._opcode === 2) {
@@ -36834,7 +36856,9 @@ class Sender {
       target.writeUIntBE(dataLength, 4, 6);
     }
 
-    if (!options.mask) return [target, data];
+    if (!options.mask) {
+      return dataLength ? [target, data] : [target];
+    }
 
     target[1] |= 0x80;
     target[offset - 4] = mask[0];
@@ -36842,6 +36866,7 @@ class Sender {
     target[offset - 2] = mask[2];
     target[offset - 1] = mask[3];
 
+    if (!dataLength) return [target];
     if (skipMasking) return [target, data];
 
     if (merge) {
@@ -37738,12 +37763,14 @@ class WebSocketServer extends EventEmitter {
    *     called
    * @param {Function} [options.handleProtocols] A hook to handle protocols
    * @param {String} [options.host] The hostname where to bind the server
-   * @param {Number} [options.maxBufferedChunks=1048576] The maximum number of
+   * @param {Number} [options.maxBufferedChunks=262144] The maximum number of
    *     buffered data chunks
-   * @param {Number} [options.maxFragments=131072] The maximum number of message
+   * @param {Number} [options.maxFragments=16384] The maximum number of message
    *     fragments
    * @param {Number} [options.maxPayload=104857600] The maximum allowed message
    *     size
+   * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+   *     pending automatic pongs
    * @param {Boolean} [options.noServer=false] Enable no server mode
    * @param {String} [options.path] Accept only connections matching this path
    * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
@@ -37764,9 +37791,10 @@ class WebSocketServer extends EventEmitter {
     options = {
       allowSynchronousEvents: true,
       autoPong: true,
-      maxBufferedChunks: 1024 * 1024,
-      maxFragments: 128 * 1024,
+      maxBufferedChunks: 256 * 1024,
+      maxFragments: 16 * 1024,
       maxPayload: 100 * 1024 * 1024,
+      maxPendingAutoPongs: 60,
       skipUTF8Validation: false,
       perMessageDeflate: false,
       handleProtocols: null,
@@ -37941,7 +37969,7 @@ class WebSocketServer extends EventEmitter {
 
     const key = req.headers['sec-websocket-key'];
     const upgrade = req.headers.upgrade;
-    const version = +req.headers['sec-websocket-version'];
+    const version = req.headers['sec-websocket-version'];
 
     if (req.method !== 'GET') {
       const message = 'Invalid HTTP method';
@@ -37961,7 +37989,7 @@ class WebSocketServer extends EventEmitter {
       return;
     }
 
-    if (version !== 13 && version !== 8) {
+    if (version !== '13' && version !== '8') {
       const message = 'Missing or invalid Sec-WebSocket-Version header';
       abortHandshakeOrEmitwsClientError(this, req, socket, 400, message, {
         'Sec-WebSocket-Version': '13, 8'
@@ -38021,7 +38049,7 @@ class WebSocketServer extends EventEmitter {
     if (this.options.verifyClient) {
       const info = {
         origin:
-          req.headers[`${version === 8 ? 'sec-websocket-origin' : 'origin'}`],
+          req.headers[`${version === '8' ? 'sec-websocket-origin' : 'origin'}`],
         secure: !!(req.socket.authorized || req.socket.encrypted),
         req
       };
@@ -38271,6 +38299,7 @@ const EventEmitter = __nccwpck_require__(2361);
 const https = __nccwpck_require__(5687);
 const http = __nccwpck_require__(3685);
 const net = __nccwpck_require__(1808);
+const querystring = __nccwpck_require__(3477);
 const tls = __nccwpck_require__(4404);
 const { randomBytes, createHash } = __nccwpck_require__(6113);
 const { Duplex, Readable } = __nccwpck_require__(2781);
@@ -38340,22 +38369,42 @@ class WebSocket extends EventEmitter {
       this._redirects = 0;
 
       if (protocols === undefined) {
-        protocols = [];
+        if (!options || options.protocols === undefined) {
+          protocols = [];
+        } else if (Array.isArray(options.protocols)) {
+          protocols = options.protocols;
+        } else {
+          protocols = [options.protocols];
+        }
       } else if (!Array.isArray(protocols)) {
         if (typeof protocols === 'object' && protocols !== null) {
           options = protocols;
-          protocols = [];
+
+          if (options.protocols === undefined) {
+            protocols = [];
+          } else if (Array.isArray(options.protocols)) {
+            protocols = options.protocols;
+          } else {
+            protocols = [options.protocols];
+          }
         } else {
           protocols = [protocols];
         }
       }
 
-      initAsClient(this, address, protocols, options);
+      options = initAsClient(this, address, protocols, options);
     } else {
-      this._autoPong = options.autoPong;
-      this._closeTimeout = options.closeTimeout;
       this._isServer = true;
     }
+
+    if (options.autoPong) {
+      this._autoPong = true;
+      this._autoPongComplete = () => autoPongComplete(this);
+      this._pendingAutoPongs = 0;
+      this._maxPendingAutoPongs = options.maxPendingAutoPongs | 0;
+    }
+
+    this._closeTimeout = options.closeTimeout;
   }
 
   /**
@@ -38583,7 +38632,6 @@ class WebSocket extends EventEmitter {
       return;
     }
 
-    this._readyState = WebSocket.CLOSING;
     this._sender.close(code, data, !this._isServer, (err) => {
       //
       // This error is handled by the `'error'` listener on the socket. We only
@@ -38601,6 +38649,7 @@ class WebSocket extends EventEmitter {
       }
     });
 
+    this._readyState = WebSocket.CLOSING;
     setCloseTimer(this);
   }
 
@@ -38911,12 +38960,14 @@ module.exports = WebSocket;
  *     masking key
  * @param {Number} [options.handshakeTimeout] Timeout in milliseconds for the
  *     handshake request
- * @param {Number} [options.maxBufferedChunks=1048576] The maximum number of
+ * @param {Number} [options.maxBufferedChunks=262144] The maximum number of
  *     buffered data chunks
- * @param {Number} [options.maxFragments=131072] The maximum number of message
+ * @param {Number} [options.maxFragments=16384] The maximum number of message
  *     fragments
  * @param {Number} [options.maxPayload=104857600] The maximum allowed message
  *     size
+ * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+ *     pending automatic pongs
  * @param {Number} [options.maxRedirects=10] The maximum number of redirects
  *     allowed
  * @param {String} [options.origin] Value of the `Origin` or
@@ -38927,6 +38978,7 @@ module.exports = WebSocket;
  *     `Sec-WebSocket-Version` header
  * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
  *     not to skip UTF-8 validation for text and close messages
+ * @return {Object} The resolved options object used for initialization
  * @private
  */
 function initAsClient(websocket, address, protocols, options) {
@@ -38935,9 +38987,10 @@ function initAsClient(websocket, address, protocols, options) {
     autoPong: true,
     closeTimeout: CLOSE_TIMEOUT,
     protocolVersion: protocolVersions[1],
-    maxBufferedChunks: 1024 * 1024,
-    maxFragments: 128 * 1024,
+    maxBufferedChunks: 256 * 1024,
+    maxFragments: 16 * 1024,
     maxPayload: 100 * 1024 * 1024,
+    maxPendingAutoPongs: 60,
     skipUTF8Validation: false,
     perMessageDeflate: true,
     followRedirects: false,
@@ -38946,15 +38999,13 @@ function initAsClient(websocket, address, protocols, options) {
     socketPath: undefined,
     hostname: undefined,
     protocol: undefined,
+    protocols: undefined,
     timeout: undefined,
     method: 'GET',
     host: undefined,
     path: undefined,
     port: undefined
   };
-
-  websocket._autoPong = opts.autoPong;
-  websocket._closeTimeout = opts.closeTimeout;
 
   if (!protocolVersions.includes(opts.protocolVersion)) {
     throw new RangeError(
@@ -38975,10 +39026,9 @@ function initAsClient(websocket, address, protocols, options) {
     }
   }
 
-  if (parsedUrl.protocol === 'http:') {
-    parsedUrl.protocol = 'ws:';
-  } else if (parsedUrl.protocol === 'https:') {
-    parsedUrl.protocol = 'wss:';
+  if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+    parsedUrl = new URL(parsedUrl);
+    parsedUrl.protocol = parsedUrl.protocol === 'http:' ? 'ws:' : 'wss:';
   }
 
   websocket._url = parsedUrl.href;
@@ -39066,14 +39116,22 @@ function initAsClient(websocket, address, protocols, options) {
     }
   }
   if (parsedUrl.username || parsedUrl.password) {
-    opts.auth = `${parsedUrl.username}:${parsedUrl.password}`;
+    const username = querystring.unescape(parsedUrl.username);
+    const password = querystring.unescape(parsedUrl.password);
+
+    opts.auth = `${username}:${password}`;
   }
 
   if (isIpcUrl) {
-    const parts = opts.path.split(':');
+    const i = opts.path.indexOf(':');
 
-    opts.socketPath = parts[0];
-    opts.path = parts[1];
+    if (i === -1) {
+      opts.socketPath = opts.path;
+      opts.path = '';
+    } else {
+      opts.socketPath = opts.path.slice(0, i);
+      opts.path = opts.path.slice(i + 1);
+    }
   }
 
   let req;
@@ -39132,7 +39190,19 @@ function initAsClient(websocket, address, protocols, options) {
         'Basic ' + Buffer.from(opts.auth).toString('base64');
     }
 
-    req = websocket._req = request(opts);
+    try {
+      req = websocket._req = request(opts);
+    } catch (err) {
+      if (websocket._redirects === 0) throw err;
+
+      //
+      // The request is created in a listener of the `'response'` event when
+      // following a redirect. Emit the error instead of throwing it as it could
+      // not be caught otherwise.
+      //
+      emitErrorAndClose(websocket, err);
+      return;
+    }
 
     if (websocket._redirects) {
       //
@@ -39306,13 +39376,15 @@ function initAsClient(websocket, address, protocols, options) {
   } else {
     req.end();
   }
+
+  return opts;
 }
 
 /**
  * Emit the `'error'` and `'close'` events.
  *
  * @param {WebSocket} websocket The WebSocket instance
- * @param {Error} The error to emit
+ * @param {Error} err The error to emit
  * @private
  */
 function emitErrorAndClose(websocket, err) {
@@ -39434,8 +39506,19 @@ function receiverOnConclude(code, reason) {
   const websocket = this[kWebSocket];
 
   websocket._closeFrameReceived = true;
-  websocket._closeMessage = reason;
   websocket._closeCode = code;
+
+  //
+  // The reason is a view into the buffer the socket delivered. Copy it so that
+  // the `WebSocket` does not keep that buffer alive. The copy is not pooled
+  // because a pooled one would keep the pool alive in the same way.
+  //
+  if (reason.length === 0) {
+    websocket._closeMessage = EMPTY_BUFFER;
+  } else {
+    websocket._closeMessage = Buffer.allocUnsafeSlow(reason.length);
+    websocket._closeMessage.set(reason);
+  }
 
   if (websocket._socket[kWebSocket] === undefined) return;
 
@@ -39513,8 +39596,29 @@ function receiverOnMessage(data, isBinary) {
 function receiverOnPing(data) {
   const websocket = this[kWebSocket];
 
-  if (websocket._autoPong) websocket.pong(data, !this._isServer, NOOP);
+  if (websocket._autoPong && websocket.readyState === WebSocket.OPEN) {
+    if (
+      websocket._maxPendingAutoPongs > 0 &&
+      websocket._pendingAutoPongs >= websocket._maxPendingAutoPongs
+    ) {
+      websocket.terminate();
+    } else {
+      websocket._pendingAutoPongs++;
+      websocket.pong(data, !this._isServer, websocket._autoPongComplete);
+    }
+  }
+
   websocket.emit('ping', data);
+}
+
+/**
+ * The callback for automatic pong responses.
+ *
+ * @param {WebSocket} websocket The WebSocket instance
+ * @private
+ */
+function autoPongComplete(websocket) {
+  websocket._pendingAutoPongs--;
 }
 
 /**
@@ -39540,7 +39644,7 @@ function resume(stream) {
 /**
  * The `Sender` error event handler.
  *
- * @param {Error} The error
+ * @param {Error} err The error
  * @private
  */
 function senderOnError(err) {
@@ -53894,18 +53998,33 @@ class WispAPI {
 }
 
 ;// CONCATENATED MODULE: ./node_modules/ansi-regex/index.js
+// Valid string terminator sequences are ESC\ and 0x9c; OSC also accepts BEL.
+const ST = String.raw`(?:\u001B\u005C|\u009C)`;
+
+// OSC sequences only: ESC ] ... BEL/ST (or the C1 introducer 0x9d ... BEL/ST).
+// Payloads stop at terminators, cancellations, and C1 controls. An unterminated string cannot swallow the next sequence or repeatedly scan its payload from later introducers. Terminals likewise abort a control string on an unexpected ESC.
+const stringControls = String.raw`\u0018\u001A\u001B\u0080-\u009F`;
+const osc = String.raw`(?:\u001B\]|\u009D)[^\u0007${stringControls}]*(?:\u0007|${ST})`;
+
+// DCS, SOS, PM, APC, and screen window titles have opaque payloads terminated by ST. Nested ESC payloads, such as tmux passthrough, require a parser.
+const controlString = String.raw`(?:\u001B[PX^_k]|[\u0090\u0098\u009E\u009F])[^${stringControls}]*${ST}`;
+
+// Linux console palette controls have fixed lengths and no string terminator; iTerm2 terminates its palette assignments. Consume an immediately adjacent OSC terminator, but match these controls before OSC so a later BEL cannot consume visible text.
+const linuxPalette = String.raw`\u001B\](?:P[\dA-Fa-f]{7}|R)(?:\u0007|${ST})?`;
+
+// CSI: ESC [ or C1 CSI, parameter bytes (0x30–0x3f), intermediate bytes (0x20–0x2f), then a final byte (0x40–0x7e).
+// `= < >` are final bytes in two-byte VT52 escapes (`ESC >`) but parameter bytes in a CSI (`ESC [ > 0 ; 276 ; 0 c`, the device attributes reply). Match CSI first to consume the whole sequence, where its introducer makes the two unambiguous.
+const csi = String.raw`(?:\u001B\[|\u009B)[\u0030-\u003F]*[\u0020-\u002F]*[\u0040-\u007E]`;
+
+// Related escapes: ESC, intermediate bytes (0x20–0x2f), then a final byte (0x30–0x7e), or a supported two-byte escape.
+// The two-byte final class stays narrow so that ESC followed by an arbitrary character is not read as a sequence. CSI parameters belong only to the CSI form, preventing partial matches and avoiding a second scan with nested repetition.
+// Escapes whose final byte is a digit include `ESC 7` and `ESC 8` (save and restore cursor), `ESC ( 0` (line drawing character set), and `ESC # 8` (screen alignment).
+// A digit is never a CSI final byte. These escapes end immediately at their final byte, so `ESC 7 l` is read as the escape followed by text rather than a sequence with parameter 7 and final byte `l`.
+const ansi_regex_escape = String.raw`\u001B(?:[\u0020-\u002F]+[\u0030-\u007E]|[\dA-PR-TZcf-oq-uy=><~|}])`;
+
+const pattern = `${linuxPalette}|${osc}|${controlString}|${csi}|${ansi_regex_escape}`;
+
 function ansiRegex({onlyFirst = false} = {}) {
-	// Valid string terminator sequences are BEL, ESC\, and 0x9c
-	const ST = '(?:\\u0007|\\u001B\\u005C|\\u009C)';
-
-	// OSC sequences only: ESC ] ... ST (non-greedy until the first ST)
-	const osc = `(?:\\u001B\\][\\s\\S]*?${ST})`;
-
-	// CSI and related: ESC/C1, optional intermediates, optional params (supports ; and :) then final byte
-	const csi = '[\\u001B\\u009B][[\\]()#;?]*(?:\\d{1,4}(?:[;:]\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]';
-
-	const pattern = `${osc}|${csi}`;
-
 	return new RegExp(pattern, onlyFirst ? undefined : 'g');
 }
 
@@ -54097,6 +54216,11 @@ class WispWebSocket {
 ;// CONCATENATED MODULE: ./node_modules/wispjs/dist/wisp_socket/pool.js
 
 const WISP_DEBUG = process.env.WISP_DEBUG === "true";
+const REAUTH_INTERVAL = (() => {
+    const parsed = process.env.WISP_REAUTH_INTERVAL ? parseInt(process.env.WISP_REAUTH_INTERVAL) : NaN;
+    return Number.isFinite(parsed) ? parsed : 9 * 60 * 1000;
+})();
+const REAUTH_TIMEOUT = 10000;
 /**
  * A single Worker within a {@link WebsocketPool}
  *
@@ -54175,16 +54299,59 @@ class PoolWorker {
                 this.reconnectAttempts = 0;
                 this.connected = true;
                 clearTimeout(timeout);
+                this.scheduleReauth();
                 resolve();
             });
             socket.connect();
         });
+    }
+    // Resets the re-auth clock. Runs on every successful auth.
+    scheduleReauth() {
+        clearTimeout(this.reauthTimer);
+        this.reauthTimer = setTimeout(() => this.reauth(), REAUTH_INTERVAL);
+    }
+    // Re-auths the live socket with a fresh token. A failed re-auth is treated
+    // as a dead connection and handed to the reconnect path.
+    async reauth() {
+        if (!this.connected || this.intentionalDisconnect || this.done) {
+            return;
+        }
+        if (this.pool.refreshDetails) {
+            try {
+                const details = await this.pool.refreshDetails();
+                this.url = details.url;
+                this.token = details.token;
+            }
+            catch (e) {
+                this.logger.error("Re-auth: failed to refresh details", e);
+                return this.handleDisconnect("reauth refresh failure");
+            }
+        }
+        const socket = this.socket;
+        const ok = await new Promise((resolve) => {
+            const onSuccess = () => {
+                clearTimeout(timeout);
+                resolve(true);
+            };
+            const timeout = setTimeout(() => {
+                socket.off("auth success", onSuccess);
+                resolve(false);
+            }, REAUTH_TIMEOUT);
+            socket.once("auth success", onSuccess);
+            socket.emit("auth", this.token);
+        });
+        if (!ok) {
+            this.logger.error("Re-auth: no auth success in time");
+            return this.handleDisconnect("reauth failure");
+        }
+        this.scheduleReauth();
     }
     // Recovers from an unexpected disconnect by reconnecting with a freshly
     // fetched token (the JWT is short-lived). After maxReconnectAttempts the
     // worker is marked dead so the pool stops handing it work.
     async handleDisconnect(reason) {
         this.connected = false;
+        clearTimeout(this.reauthTimer);
         if (this.intentionalDisconnect || this.done) {
             return;
         }
@@ -54216,6 +54383,7 @@ class PoolWorker {
     disconnect() {
         this.intentionalDisconnect = true;
         this.connected = false;
+        clearTimeout(this.reauthTimer);
         return new Promise((resolve) => {
             const timeout = setTimeout(() => {
                 this.logger.error("Socket didn't disconnect in time");
@@ -54418,11 +54586,16 @@ class GitSocket {
      *
      * @param dir The full directory path to pull
      * @param timeout In milliseconds, how long to wait before timing out
+     * @param resetHard When true, forces the pull by discarding local changes first
      *
      * @public
      */
-    async pull(dir, timeout = 10000) {
-        return await this.withAuthRetry("git-pull", { directory: dir }, timeout);
+    async pull(dir, timeout = 10000, resetHard = false) {
+        const params = { directory: dir };
+        if (resetHard) {
+            params.reset_hard = true;
+        }
+        return await this.withAuthRetry("git-pull", params, timeout);
     }
     /**
      * Clones a repository into the given parent directory.
@@ -54765,8 +54938,13 @@ class WispSocket {
                 const logger = worker.logger;
                 logger.log("Running setupConsoleListener");
                 return new Promise((resolve) => {
-                    worker.socket.on("console output", (line) => {
+                    const cleanup = () => {
+                        worker.socket.off("console output", handleLine);
+                        worker.socket.off("disconnect", handleDisconnect);
+                    };
+                    const handleLine = (line) => {
                         if (this.consoleCallbacks.length == 0) {
+                            cleanup();
                             return resolve();
                         }
                         this.consoleCallbacks.forEach((callback) => {
@@ -54777,7 +54955,16 @@ class WispSocket {
                                 logger.error("Failed to run console callback", e);
                             }
                         });
-                    });
+                    };
+                    const handleDisconnect = () => {
+                        cleanup();
+                        resolve();
+                        if (this.consoleCallbacks.length > 0) {
+                            this.setupConsoleListener();
+                        }
+                    };
+                    worker.socket.on("console output", handleLine);
+                    worker.socket.once("disconnect", handleDisconnect);
                 });
             });
         });
@@ -55010,17 +55197,28 @@ const failureSection = (title, failures) => {
     const list = failures.map(({ addon, error }) => `- ${getLinkForAddon(addon)}: \`${error}\``);
     return `${title}\n${list.join("\n")}`;
 };
+const WEBHOOK_SEND_ATTEMPTS = 3;
 const sendWebhook = async (webhook, embeds, content) => {
     const body = JSON.stringify({ embeds, content });
     const headers = new Headers({ "Content-Type": "application/json" });
-    const response = await fetch(webhook, { method: "POST", body, headers });
-    if (!response.ok) {
-        console.error("Failed to send webhook", response.statusText, response.status, await response.text());
+    for (let attempt = 1; attempt <= WEBHOOK_SEND_ATTEMPTS; attempt++) {
+        // wait=true makes Discord return the stored message, so embeds it silently dropped are detected
+        const response = await fetch(`${webhook}?wait=true`, { method: "POST", body, headers });
+        if (!response.ok) {
+            console.error("Failed to send webhook", response.statusText, response.status, await response.text());
+        }
+        else {
+            const message = await response.json().catch(() => null);
+            const stored = message?.embeds?.length ?? 0;
+            if (stored === embeds.length) {
+                console.log(`Webhook sent (${stored} embed(s) stored)`);
+                return true;
+            }
+            console.error(`Webhook stored ${stored} embed(s), expected ${embeds.length}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
     }
-    else {
-        console.log(`Webhook sent (${response.status}, ${embeds.length} embed(s))`);
-    }
-    return response.ok;
+    return false;
 };
 const generateUpdateWebhook = async (changes, alertWebhook, serverName) => {
     const send = (embeds) => {
@@ -57455,7 +57653,8 @@ const cloneAddons = async (wisp, desiredAddons, privacyMap) => {
  */
 const errorsTriggeringReclone = {
     "No merge base found": true,
-    "Unknown Error. Try again later.": true
+    "Unknown Error. Try again later.": true,
+    "not_fast_forward": true
 };
 const updateAddon = async (wisp, addon) => {
     let pullResult;
@@ -57474,15 +57673,21 @@ const updateAddon = async (wisp, addon) => {
                 throw (e);
             }
             else {
-                logger.info(`'${errorMessage}' on nonstandared branch pull - deleting and recloning`, addon.path);
-                // Delete and reclone
-                await wisp.api.Filesystem.DeleteFiles([addon.path]);
-                await wisp.socket.Git.clone(addon.url, "/garrysmod/addons", addon.branch);
-                if (addon.name !== addon.repo) {
-                    logger.info(`Recloned a broken repo that has a custom name: ${addon.url} wants to be at ${addon.name}`);
-                    await wisp.api.Filesystem.RenameFile(`/garrysmod/addons/${addon.repo}`, `/garrysmod/addons/${addon.name}`);
+                logger.info(`'${errorMessage}' on nonstandared branch pull - force pulling`, addon.path);
+                try {
+                    pullResult = await wisp.socket.Git.pull(addon.path, 10000, true);
+                    logger.info("Got force pull result:", pullResult);
                 }
-                pullResult = await wisp.socket.Git.pull(addon.path);
+                catch (forcePullError) {
+                    logger.info(`Force pull failed: ${errorToMessage(forcePullError)} - deleting and recloning`, addon.path);
+                    await wisp.api.Filesystem.DeleteFiles([addon.path]);
+                    await wisp.socket.Git.clone(addon.url, "/garrysmod/addons", addon.branch);
+                    if (addon.name !== addon.repo) {
+                        logger.info(`Recloned a broken repo that has a custom name: ${addon.url} wants to be at ${addon.name}`);
+                        await wisp.api.Filesystem.RenameFile(`/garrysmod/addons/${addon.repo}`, `/garrysmod/addons/${addon.name}`);
+                    }
+                    pullResult = await wisp.socket.Git.pull(addon.path);
+                }
             }
         }
         else {
