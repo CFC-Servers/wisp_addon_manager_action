@@ -23,6 +23,7 @@ jobs:
       - name: Install deps and build
         run: |
           npm ci
+          npm update wisp_addon_manager
           rm -rf dist
           npm run build
           rm -f dist/package.json
