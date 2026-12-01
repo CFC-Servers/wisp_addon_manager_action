@@ -54,9 +54,29 @@ try {
         serverConfig: serverConfigContents
     }
 
-    ManageAddons(config).then(() => {
+    ManageAddons(config).then((failures: any) => {
+        const failed = failures.create.length + failures.update.length + failures.delete.length > 0
+
+        if (failed) {
+            const counts = `${failures.create.length} add, ${failures.update.length} update, ${failures.delete.length} remove`
+            core.setFailed(`Addon manager reported failures (${counts}) - see the failure webhook for details`)
+            process.exit(1)
+        }
+
         core.setOutput("success", true)
         process.exit(0)
+    }).catch((e: any) => {
+        console.error(e)
+
+        if (e instanceof Error) {
+            core.setFailed(e.message)
+        } else if (typeof e === "string") {
+            core.setFailed(e)
+        } else {
+            core.setFailed("Unknown error")
+        }
+
+        process.exit(1)
     })
 }
 catch (e) {
